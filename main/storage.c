@@ -144,6 +144,15 @@ sd_mount_done:
 
 void storage_deinit(void)
 {
+    /* Defensive: storage_init() may have failed before creating the mutex
+     * (e.g. ESP_ERR_NO_MEM). Avoid null-pointer deref on xSemaphoreTake.
+     * The storage_is_*() query functions already do this check; deinit did not. */
+    if (s_storage_mutex == NULL)
+    {
+        ESP_LOGW(TAG, "storage_deinit: mutex not created, nothing to do");
+        return;
+    }
+
 #if STORAGE_USES_SD
     xSemaphoreTake(s_storage_mutex, portMAX_DELAY);
     bool sd = sd_mounted;

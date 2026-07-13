@@ -119,7 +119,7 @@ static bool s_hw_initialized = false;
 
 static volatile DSTATUS Stat = STA_NOINIT;
 static BYTE CardType;
-static gpio_num_t cs_pin;
+static gpio_num_t cs_pin = GPIO_NUM_MAX;
 
 // --- CRC Functions ---
 
@@ -767,9 +767,18 @@ static DRESULT ff_sd_spi_ioctl(BYTE pdrv, BYTE cmd, void *buff)
             {
                 if (CardType & CT_SD1)
                 {
+                    /* (csd[13] >> 6) is a 2-bit field SECTOR_SIZE; value 0 is
+                     * reserved/invalid and would yield a negative shift count
+                     * (UB in C). Bail out with an error instead. */
+                    unsigned shift = (csd[13] >> 6);
+                    if (shift == 0)
+                    {
+                        ESP_LOGE(TAG, "Invalid CSD SECTOR_SIZE field (shift=0)");
+                        break;
+                    }
                     *(DWORD *)buff = (((csd[10] & 63) << 1) +
                                       ((WORD)(csd[11] & 128) >> 7) + 1)
-                                     << ((csd[13] >> 6) - 1);
+                                     << (shift - 1);
                 }
                 else
                 {

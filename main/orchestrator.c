@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_system.h"
+#include "esp_timer.h"   /* esp_timer_get_time() for non-blocking DNS backoff */
 
 void server_orchestrator_task(void *pvParameters)
 {
@@ -22,19 +23,55 @@ void server_orchestrator_task(void *pvParameters)
 
     server_cmd_msg_t msg;
     int dns_error_count = 0;
+    int64_t dns_restart_at_us = 0; /* 0 = no pending DNS restart */
 
     while (1)
     {
-        if (xQueueReceive(ctx->server_cmd_queue, &msg, pdMS_TO_TICKS(2000)) != pdTRUE)
+        /* Short wait so we can honour the DNS restart deadline and SHUTDOWN
+         * without blocking the orchestrator for up to 30 s inside vTaskDelay.
+         * Default poll is 200 ms; if a DNS restart is pending we cap the wait
+         * at the remaining time so it fires as soon as it is due. */
+        TickType_t wait_ticks = pdMS_TO_TICKS(200);
+        if (dns_restart_at_us != 0)
+        {
+            int64_t left_us = dns_restart_at_us - esp_timer_get_time();
+            if (left_us <= 0)
+                wait_ticks = 0;
+            else
+            {
+                TickType_t left_ticks = pdMS_TO_TICKS((uint32_t)(left_us / 1000));
+                if (left_ticks < wait_ticks)
+                    wait_ticks = left_ticks ? left_ticks : 1;
+            }
+        }
+
+        if (xQueueReceive(ctx->server_cmd_queue, &msg, wait_ticks) != pdTRUE)
         {
             if (xEventGroupGetBits(ctx->events) & EVT_SHUTDOWN_BIT)
                 goto orch_exit;
+
+            /* Deadline reached for a delayed DNS restart after an error. */
+            if (dns_restart_at_us != 0 &&
+                esp_timer_get_time() >= dns_restart_at_us)
+            {
+                dns_restart_at_us = 0;
+                if ((xEventGroupGetBits(ctx->events) & EVT_SHUTDOWN_BIT) == 0 &&
+                    (xEventGroupGetBits(ctx->events) & EVT_SERVERS_RUNNING_BIT))
+                {
+                    ESP_LOGI(TAG, "Orchestrator: delayed DNS restart now (error #%d)",
+                             dns_error_count);
+                    start_dns_server();
+                    ESP_LOGI(TAG, "Orchestrator: DNS RESTARTED after error (attempt #%d)",
+                             dns_error_count);
+                }
+            }
             continue;
         }
 
         switch (msg.cmd)
         {
         case SERVER_CMD_START:
+            dns_restart_at_us = 0;
             if (xEventGroupGetBits(ctx->events) & EVT_SERVERS_RUNNING_BIT)
             {
                 ESP_LOGD(TAG, "Orchestrator: START ignored (already running)");
@@ -62,6 +99,7 @@ void server_orchestrator_task(void *pvParameters)
             break;
 
         case SERVER_CMD_STOP:
+            dns_restart_at_us = 0;
             if (xEventGroupGetBits(ctx->events) & EVT_SERVERS_RUNNING_BIT)
             {
                 // Double-check client count to handle the race
@@ -121,18 +159,25 @@ void server_orchestrator_task(void *pvParameters)
                          dns_error_count, delay_sec, jitter_ms);
 
                 stop_dns_server();
-                vTaskDelay(pdSEC_TO_TICKS(delay_sec) + pdMS_TO_TICKS(jitter_ms));
-                start_dns_server();
 
-                ESP_LOGI(TAG, "Orchestrator: DNS RESTARTED after error (attempt #%d)", dns_error_count);
+                /* Schedule the restart instead of blocking the orchestrator
+                 * with vTaskDelay. This keeps SHUTDOWN/STOP/START responsive
+                 * while the backoff timer runs. */
+                dns_restart_at_us = esp_timer_get_time() +
+                    (int64_t)delay_sec * 1000000LL +
+                    (int64_t)jitter_ms * 1000LL;
+                ESP_LOGI(TAG, "Orchestrator: DNS restart scheduled in %us (+%ums)",
+                         delay_sec, jitter_ms);
             }
             else
             {
+                dns_restart_at_us = 0;
                 ESP_LOGD(TAG, "Orchestrator: DNS error ignored (not supposed to be running)");
             }
             break;
 
         case SERVER_CMD_SHUTDOWN:
+            dns_restart_at_us = 0;
             if (xEventGroupGetBits(ctx->events) & EVT_SERVERS_RUNNING_BIT)
             {
                 xEventGroupClearBits(ctx->events, EVT_SERVERS_RUNNING_BIT);

@@ -314,7 +314,7 @@ static esp_err_t main_handler(httpd_req_t *req)
         "/generate_204", "/gen_204", "/hotspot-detect.html",
         "/library/test/success.html", "/success.txt", "/connecttest.txt",
         "/ncsi.txt", "/redirect", "/canonical.html", "/wpad.dat"};
-    for (int i = 0; i < sizeof(captive_detect_uris) / sizeof(captive_detect_uris[0]); i++)
+    for (uint32_t i = 0; i < sizeof(captive_detect_uris) / sizeof(captive_detect_uris[0]); i++)
     {
         if (strcmp(req->uri, captive_detect_uris[i]) == 0)
         {
@@ -333,7 +333,7 @@ static esp_err_t main_handler(httpd_req_t *req)
     // 5. GET — captive portal pages → index.html
     // ================================================================
     static const char *captive_page_uris[] = {"/", "/?", "/portal", "/portal?"};
-    for (int i = 0; i < sizeof(captive_page_uris) / sizeof(captive_page_uris[0]); i++)
+    for (uint32_t i = 0; i < sizeof(captive_page_uris) / sizeof(captive_page_uris[0]); i++)
     {
         if (strcmp(req->uri, captive_page_uris[i]) == 0)
         {
