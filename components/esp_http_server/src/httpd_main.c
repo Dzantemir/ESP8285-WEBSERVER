@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/param.h>
@@ -17,15 +18,21 @@
 #include <esp_http_server.h>
 #include "esp_httpd_priv.h"
 #include "ctrl_sock.h"
-#if CONFIG_HTTPD_QUEUE_WORK_BLOCKING
 #include "freertos/semphr.h"
-#endif
 
 #if defined(CONFIG_LWIP_MAX_SOCKETS)
 #define HTTPD_MAX_SOCKETS CONFIG_LWIP_MAX_SOCKETS
 #else
 /* LwIP component is not included into the build, use a default value */
 #define HTTPD_MAX_SOCKETS 15
+#endif
+
+#ifndef CONFIG_LWIP_UDP_RECVMBOX_SIZE
+#ifdef CONFIG_UDP_RECVMBOX_SIZE
+#define CONFIG_LWIP_UDP_RECVMBOX_SIZE CONFIG_UDP_RECVMBOX_SIZE
+#else
+#define CONFIG_LWIP_UDP_RECVMBOX_SIZE 6
+#endif
 #endif
 
 static const int DEFAULT_KEEP_ALIVE_IDLE = 5;
@@ -44,14 +51,14 @@ ESP_EVENT_DEFINE_BASE(ESP_HTTP_SERVER_EVENT);
 
 void esp_http_server_dispatch_event(int32_t event_id, const void* event_data, size_t event_data_size)
 {
-    esp_err_t err = esp_event_post(ESP_HTTP_SERVER_EVENT, event_id, (void *)event_data, event_data_size, ESP_HTTP_SERVER_EVENT_POST_TIMEOUT);
+    esp_err_t err = esp_event_post(ESP_HTTP_SERVER_EVENT, event_id,(void *)event_data, event_data_size, ESP_HTTP_SERVER_EVENT_POST_TIMEOUT);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to post esp_http_server event: %s", esp_err_to_name(err));
     }
 }
 #endif // CONFIG_HTTPD_ENABLE_EVENTS
 
-static esp_err_t httpd_accept_conn(struct httpd_data *hd, int listen_fd)
+static esp_err_t httpd_accept_conn(struct httpd_data *hd)
 {
     /* If no space is available for new session, close the least recently used one */
     if (hd->config.lru_purge_enable == true) {
@@ -74,7 +81,7 @@ static esp_err_t httpd_accept_conn(struct httpd_data *hd, int listen_fd)
 
     struct sockaddr_storage addr_from;
     socklen_t addr_from_len = sizeof(addr_from);
-    int new_fd = accept(listen_fd, (struct sockaddr *)&addr_from, &addr_from_len);
+    int new_fd = accept(hd->listen_fd, (struct sockaddr *)&addr_from, &addr_from_len);
     if (new_fd < 0) {
         ESP_LOGE(TAG, LOG_FMT("error in accept (%d)"), errno);
         return ESP_FAIL;
@@ -321,7 +328,7 @@ static esp_err_t httpd_server(struct httpd_data *hd)
      * process? */
     if (FD_ISSET(hd->listen_fd, &read_set)) {
         ESP_LOGD(TAG, LOG_FMT("processing listen socket %d"), hd->listen_fd);
-        if (httpd_accept_conn(hd, hd->listen_fd) != ESP_OK) {
+        if (httpd_accept_conn(hd) != ESP_OK) {
             ESP_LOGW(TAG, LOG_FMT("error accepting new connection"));
         }
     }
@@ -424,7 +431,7 @@ static esp_err_t httpd_server_init(struct httpd_data *hd)
         return ESP_FAIL;
     }
 
-    int msg_fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    int msg_fd = socket(CS_SOCK_AF, SOCK_DGRAM, IPPROTO_UDP);
     if (msg_fd < 0) {
         ESP_LOGE(TAG, LOG_FMT("error in creating msg socket (%d)"), errno);
         close(fd);

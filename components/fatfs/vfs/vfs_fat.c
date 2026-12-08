@@ -14,6 +14,10 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include <assert.h>
+#include <time.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/errno.h>
@@ -166,8 +170,8 @@ esp_err_t esp_vfs_fat_register(const char* base_path, const char* fat_drive, siz
     }
     memset(fat_ctx->o_append, 0, max_files * sizeof(bool));
     fat_ctx->max_files = max_files;
-    strlcpy(fat_ctx->fat_drive, fat_drive, sizeof(fat_ctx->fat_drive) - 1);
-    strlcpy(fat_ctx->base_path, base_path, sizeof(fat_ctx->base_path) - 1);
+    strlcpy(fat_ctx->fat_drive, fat_drive, sizeof(fat_ctx->fat_drive));
+    strlcpy(fat_ctx->base_path, base_path, sizeof(fat_ctx->base_path));
 
     esp_err_t err = esp_vfs_register(base_path, &vfs, fat_ctx);
     if (err != ESP_OK) {
@@ -199,6 +203,9 @@ esp_err_t esp_vfs_fat_unregister_path(const char* base_path)
         return err;
     }
     _lock_close(&fat_ctx->lock);
+    if (s_fat_ctx == fat_ctx) {
+        s_fat_ctx = NULL;
+    }
     free(fat_ctx->o_append);
     free(fat_ctx);
     s_fat_ctxs[ctx] = NULL;
@@ -325,10 +332,21 @@ static int vfs_fat_open(void* ctx, const char * path, int flags, int mode)
 static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
+    _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
     FRESULT res;
     if (fat_ctx->o_append[fd]) {
         if ((res = f_lseek(file, f_size(file))) != FR_OK) {
+            _lock_release(&fat_ctx->lock);
             ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
             errno = fresult_to_errno(res);
             return -1;
@@ -336,6 +354,7 @@ static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
     }
     unsigned written = 0;
     res = f_write(file, data, size, &written);
+    _lock_release(&fat_ctx->lock);
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
@@ -349,9 +368,20 @@ static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
 static ssize_t vfs_fat_read(void* ctx, int fd, void * dst, size_t size)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
+    _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
     unsigned read = 0;
     FRESULT res = f_read(file, dst, size, &read);
+    _lock_release(&fat_ctx->lock);
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
@@ -366,8 +396,16 @@ static ssize_t vfs_fat_pread(void *ctx, int fd, void *dst, size_t size, off_t of
 {
     ssize_t ret = -1;
     vfs_fat_ctx_t *fat_ctx = (vfs_fat_ctx_t *) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
     _lock_acquire(&fat_ctx->lock);
     FIL *file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        errno = EBADF;
+        goto pread_release;
+    }
     const off_t prev_pos = f_tell(file);
 
     FRESULT f_res = f_lseek(file, offset);
@@ -405,8 +443,16 @@ static ssize_t vfs_fat_pwrite(void *ctx, int fd, const void *src, size_t size, o
 {
     ssize_t ret = -1;
     vfs_fat_ctx_t *fat_ctx = (vfs_fat_ctx_t *) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
     _lock_acquire(&fat_ctx->lock);
     FIL *file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        errno = EBADF;
+        goto pwrite_release;
+    }
     const off_t prev_pos = f_tell(file);
 
     FRESULT f_res = f_lseek(file, offset);
@@ -443,8 +489,17 @@ pwrite_release:
 static int vfs_fat_fsync(void* ctx, int fd)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
     _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
     FRESULT res = f_sync(file);
     _lock_release(&fat_ctx->lock);
     int rc = 0;
@@ -459,8 +514,17 @@ static int vfs_fat_fsync(void* ctx, int fd)
 static int vfs_fat_close(void* ctx, int fd)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
     _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
     FRESULT res = f_close(file);
     file_cleanup(fat_ctx, fd);
     _lock_release(&fat_ctx->lock);
@@ -476,7 +540,17 @@ static int vfs_fat_close(void* ctx, int fd)
 static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
+    _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
     off_t new_pos;
     if (mode == SEEK_SET) {
         new_pos = offset;
@@ -487,10 +561,17 @@ static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
         off_t size = f_size(file);
         new_pos = size + offset;
     } else {
+        _lock_release(&fat_ctx->lock);
+        errno = EINVAL;
+        return -1;
+    }
+    if (new_pos < 0) {
+        _lock_release(&fat_ctx->lock);
         errno = EINVAL;
         return -1;
     }
     FRESULT res = f_lseek(file, new_pos);
+    _lock_release(&fat_ctx->lock);
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
@@ -502,12 +583,22 @@ static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
 static int vfs_fat_fstat(void* ctx, int fd, struct stat * st)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
+    if (fd < 0 || (size_t)fd >= fat_ctx->max_files) {
+        errno = EBADF;
+        return -1;
+    }
+    _lock_acquire(&fat_ctx->lock);
     FIL* file = &fat_ctx->files[fd];
-    st->st_size = f_size(file);
+    if (file->obj.fs == NULL) {
+        _lock_release(&fat_ctx->lock);
+        errno = EBADF;
+        return -1;
+    }
+    FSIZE_t size = f_size(file);
+    _lock_release(&fat_ctx->lock);
+    memset(st, 0, sizeof(*st));
+    st->st_size = size;
     st->st_mode = S_IRWXU | S_IRWXG | S_IRWXO | S_IFREG;
-    st->st_mtime = 0;
-    st->st_atime = 0;
-    st->st_ctime = 0;
     return 0;
 }
 
@@ -545,15 +636,19 @@ static int vfs_fat_stat(void* ctx, const char * path, struct stat * st)
     st->st_mode = get_stat_mode((info.fattrib & AM_DIR) != 0);
     fat_date_t fdate = { .as_int = info.fdate };
     fat_time_t ftime = { .as_int = info.ftime };
-    struct tm tm = {
-        .tm_mday = fdate.mday,
-        .tm_mon = fdate.mon - 1,    /* unlike tm_mday, tm_mon is zero-based */
-        .tm_year = fdate.year + 80,
-        .tm_sec = ftime.sec * 2,
-        .tm_min = ftime.min,
-        .tm_hour = ftime.hour
-    };
-    st->st_mtime = mktime(&tm);
+    if (fdate.as_int != 0) {
+        struct tm tm = {
+            .tm_mday = fdate.mday,
+            .tm_mon = fdate.mon - 1,    /* unlike tm_mday, tm_mon is zero-based */
+            .tm_year = fdate.year + 80,
+            .tm_sec = ftime.sec * 2,
+            .tm_min = ftime.min,
+            .tm_hour = ftime.hour
+        };
+        st->st_mtime = mktime(&tm);
+    } else {
+        st->st_mtime = 0;
+    }
     st->st_atime = 0;
     st->st_ctime = 0;
     return 0;
@@ -579,7 +674,7 @@ static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
     _lock_acquire(&fat_ctx->lock);
     prepend_drive_to_path(fat_ctx, &n1, &n2);
-    const size_t copy_buf_size = fat_ctx->fs.csize;
+    const size_t copy_buf_size = 512;
     FRESULT res;
     FIL* pf1 = (FIL*) ff_memalloc(sizeof(FIL));
     FIL* pf2 = (FIL*) ff_memalloc(sizeof(FIL));
@@ -597,18 +692,16 @@ static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
     memset(pf2, 0, sizeof(*pf2));
     res = f_open(pf1, n1, FA_READ | FA_OPEN_EXISTING);
     if (res != FR_OK) {
-        _lock_release(&fat_ctx->lock);
         goto fail1;
     }
     res = f_open(pf2, n2, FA_WRITE | FA_CREATE_NEW);
-    _lock_release(&fat_ctx->lock);
     if (res != FR_OK) {
         goto fail2;
     }
     size_t size_left = f_size(pf1);
     while (size_left > 0) {
-        size_t will_copy = (size_left < copy_buf_size) ? size_left : copy_buf_size;
-        size_t read;
+        UINT will_copy = (UINT)((size_left < copy_buf_size) ? size_left : copy_buf_size);
+        UINT read = 0;
         res = f_read(pf1, buf, will_copy, &read);
         if (res != FR_OK) {
             goto fail3;
@@ -616,7 +709,7 @@ static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
             res = FR_DISK_ERR;
             goto fail3;
         }
-        size_t written;
+        UINT written = 0;
         res = f_write(pf2, buf, will_copy, &written);
         if (res != FR_OK) {
             goto fail3;
@@ -628,11 +721,12 @@ static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
     }
 fail3:
     f_close(pf2);
-    free(pf2);
 fail2:
     f_close(pf1);
-    free(pf1);
 fail1:
+    _lock_release(&fat_ctx->lock);
+    free(pf2);
+    free(pf1);
     free(buf);
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
@@ -833,7 +927,12 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
     FIL* file;
 
     int ret = 0;
-    
+
+    if (length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
 
     _lock_acquire(&fat_ctx->lock);
@@ -844,8 +943,7 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
         _lock_release(&fat_ctx->lock);
         ESP_LOGD(TAG, "truncate alloc failed");
         errno = ENOMEM;
-        ret = -1;
-        goto out;
+        return -1;
     }
     memset(file, 0, sizeof(*file));
 
@@ -859,19 +957,17 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
         goto out;
     }
 
-    res = f_size(file);
+    FSIZE_t cur_size = f_size(file);
 
-    if (res < length) {
-        _lock_release(&fat_ctx->lock);
+    if (cur_size < (FSIZE_t)length) {
         ESP_LOGD(TAG, "truncate does not support extending size");
         errno = EPERM;
         ret = -1;
         goto close;
     }
 
-    res = f_lseek(file, length);
+    res = f_lseek(file, (FSIZE_t)length);
     if (res != FR_OK) {
-        _lock_release(&fat_ctx->lock);
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
         errno = fresult_to_errno(res);
         ret = -1;
@@ -879,7 +975,6 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
     }
 
     res = f_truncate(file);
-    _lock_release(&fat_ctx->lock);
 
     if (res != FR_OK) {
         ESP_LOGD(TAG, "%s: fresult=%d", __func__, res);
@@ -889,6 +984,7 @@ static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
 
 close:
     res = f_close(file);
+    _lock_release(&fat_ctx->lock);
 
     if (res != FR_OK) {
         ESP_LOGE(TAG, "closing file opened for truncate failed");
@@ -932,7 +1028,7 @@ static int vfs_fat_utime(void *ctx, const char *path, const struct utimbuf *time
         fdate.mday = tm_time.tm_mday;
         fdate.mon = tm_time.tm_mon + 1;     // January in fdate.mon is 1, and 0 in tm_time.tm_mon
         fdate.year = tm_time.tm_year - 80;  // tm_time.tm_year=0 is 1900, tm_time.tm_year=0 is 1980
-        ftime.sec = tm_time.tm_sec / 2,     // ftime.sec counts seconds by 2
+        ftime.sec = tm_time.tm_sec / 2;     // ftime.sec counts seconds by 2
         ftime.min = tm_time.tm_min;
         ftime.hour = tm_time.tm_hour;
 

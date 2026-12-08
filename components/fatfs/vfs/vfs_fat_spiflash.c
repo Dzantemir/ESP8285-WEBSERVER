@@ -51,9 +51,12 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
     }
     // connect driver to FATFS
     BYTE pdrv = 0xFF;
+    bool diskio_registered = false;
+    bool vfs_registered = false;
     if (ff_diskio_get_drive(&pdrv) != ESP_OK) {
         ESP_LOGD(TAG, "the maximum count of volumes is already mounted");
-        return ESP_ERR_NO_MEM;
+        result = ESP_ERR_NO_MEM;
+        goto fail;
     }
     ESP_LOGD(TAG, "using pdrv=%i", pdrv);
     char drv[3] = {(char)('0' + pdrv), ':', 0};
@@ -63,14 +66,15 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
         ESP_LOGE(TAG, "ff_diskio_register_wl_partition failed pdrv=%i, error - 0x(%x)", pdrv, result);
         goto fail;
     }
-    FATFS *fs;
+    diskio_registered = true;
+
+    FATFS *fs = NULL;
     result = esp_vfs_fat_register(base_path, drv, mount_config->max_files, &fs);
-    if (result == ESP_ERR_INVALID_STATE) {
-        // it's okay, already registered with VFS
-    } else if (result != ESP_OK) {
+    if (result != ESP_OK) {
         ESP_LOGD(TAG, "esp_vfs_fat_register failed 0x(%x)", result);
         goto fail;
     }
+    vfs_registered = true;
 
     // Try to mount partition
     FRESULT fresult = f_mount(fs, drv, 1);
@@ -89,7 +93,7 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
         size_t alloc_unit_size = esp_vfs_fat_get_allocation_unit_size(
                 CONFIG_WL_SECTOR_SIZE,
                 mount_config->allocation_unit_size);
-        ESP_LOGI(TAG, "Formatting FATFS partition, allocation unit size=%d", alloc_unit_size);
+        ESP_LOGI(TAG, "Formatting FATFS partition, allocation unit size=%u", (unsigned)alloc_unit_size);
         fresult = f_mkfs(drv, &(MKFS_PARM){.fmt = FM_ANY | FM_SFD, .au_size = alloc_unit_size}, workbuf, workbuf_size);
         if (fresult != FR_OK) {
             result = ESP_FAIL;
@@ -110,8 +114,17 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
 
 fail:
     free(workbuf);
-    esp_vfs_fat_unregister_path(base_path);
-    ff_diskio_unregister(pdrv);
+    if (vfs_registered) {
+        esp_vfs_fat_unregister_path(base_path);
+    }
+    if (diskio_registered) {
+        ff_diskio_unregister(pdrv);
+        ff_diskio_clear_pdrv_wl(*wl_handle);
+    }
+    if (*wl_handle != WL_INVALID_HANDLE) {
+        wl_unmount(*wl_handle);
+        *wl_handle = WL_INVALID_HANDLE;
+    }
     return result;
 }
 

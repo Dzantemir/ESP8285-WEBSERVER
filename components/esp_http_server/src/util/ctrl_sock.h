@@ -16,6 +16,34 @@
 #ifndef _CTRL_SOCK_H_
 #define _CTRL_SOCK_H_
 
+#include <sys/socket.h>
+#include "sdkconfig.h"
+
+#if defined(CONFIG_LWIP_IPV4)
+#define CS_IPV4_ENABLED     CONFIG_LWIP_IPV4
+#else
+/* ESP8266 RTOS SDK always compiles IPv4 into lwIP even when CONFIG_LWIP_IPV4 is absent */
+#define CS_IPV4_ENABLED     1
+#endif
+
+#if defined(CONFIG_LWIP_IPV6)
+#define CS_IPV6_ENABLED     CONFIG_LWIP_IPV6
+#else
+#define CS_IPV6_ENABLED     0
+#endif
+
+#if defined(CONFIG_LWIP_NETIF_LOOPBACK)
+#define CS_LOOPBACK_ENABLED CONFIG_LWIP_NETIF_LOOPBACK
+#else
+#define CS_LOOPBACK_ENABLED 0
+#endif
+
+#if CS_IPV4_ENABLED
+#define CS_SOCK_AF          AF_INET
+#else
+#define CS_SOCK_AF          AF_INET6
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

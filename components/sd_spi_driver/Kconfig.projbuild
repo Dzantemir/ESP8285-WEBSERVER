@@ -112,11 +112,14 @@ menu "SD SPI Driver"
 
     config SD_SPI_CMD42_TIMEOUT_MS
         int "CMD42 (lock/unlock) timeout (ms)"
-        range 1000 10000
-        default 3000
+        range 1000 120000
+        default 5000
         help
             Timeout for CMD42 password operations (lock, unlock,
             set password, clear password, force erase).
-            SD specification requires up to 3 seconds.
+            SD specification requires up to 3 seconds for normal lock/unlock.
+            Force erase on a large card can take significantly longer, so the
+            default is raised to 5000 ms and the range extends to 120000 ms
+            (Bug #18 fix — 3000 ms was too short for force erase on big cards).
 
 endmenu

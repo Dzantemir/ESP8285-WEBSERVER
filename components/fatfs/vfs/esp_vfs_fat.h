@@ -14,6 +14,7 @@
 
 #pragma once
 #include <stddef.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "driver/gpio.h"
 #include "driver/sdmmc_types.h"

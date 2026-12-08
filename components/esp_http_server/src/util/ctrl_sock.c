@@ -18,46 +18,39 @@
 #include "esp_log.h"
 #include "ctrl_sock.h"
 
-#ifndef CONFIG_LWIP_NETIF_LOOPBACK
-#define LOOPBACK_ENABLED 0
-#else
-#define LOOPBACK_ENABLED CONFIG_LWIP_NETIF_LOOPBACK
-#endif
-
 /* Control socket, because in some network stacks select can't be woken up any
  * other way
  */
 int cs_create_ctrl_sock(int port)
 {
-#if !LOOPBACK_ENABLED
+#if !CS_LOOPBACK_ENABLED
     ESP_LOGE("esp_http_server", "Please enable LWIP_NETIF_LOOPBACK for %s API", __func__);
     return -1;
 #endif
 
-#if CONFIG_LWIP_IPV6
-    int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-#else
-    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-#endif
+    int fd = socket(CS_SOCK_AF, SOCK_DGRAM, IPPROTO_UDP);
     if (fd < 0) {
         return -1;
     }
 
-#if CONFIG_LWIP_IPV6
-    struct sockaddr_in6 addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin6_family = AF_INET6;
-    addr.sin6_port = htons(port);
-    inet6_aton("::1", &addr.sin6_addr);
+    int ret;
+    struct sockaddr_storage addr = {};
+    socklen_t addr_len = 0;
+#if CS_IPV4_ENABLED
+    struct sockaddr_in *addr4 = (struct sockaddr_in *)&addr;
+    addr4->sin_family = AF_INET;
+    addr4->sin_port = htons(port);
+    inet_aton("127.0.0.1", &addr4->sin_addr);
+    addr_len = sizeof(struct sockaddr_in);
 #else
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    inet_aton("127.0.0.1", &addr.sin_addr);
+    struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&addr;
+    addr6->sin6_family = AF_INET6;
+    addr6->sin6_port = htons(port);
+    inet6_aton("::1", &addr6->sin6_addr);
+    addr_len = sizeof(struct sockaddr_in6);
 #endif
 
-    int ret = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+    ret = bind(fd, (struct sockaddr *)&addr, addr_len);
     if (ret < 0) {
         close(fd);
         return -1;
@@ -72,22 +65,24 @@ void cs_free_ctrl_sock(int fd)
 
 int cs_send_to_ctrl_sock(int send_fd, int port, void *data, unsigned int data_len)
 {
-#if CONFIG_LWIP_IPV6
-    struct sockaddr_in6 to_addr;
-    memset(&to_addr, 0, sizeof(to_addr));
-    to_addr.sin6_family = AF_INET6;
-    to_addr.sin6_port = htons(port);
-    inet6_aton("::1", &to_addr.sin6_addr);
+    int ret;
+    struct sockaddr_storage to_addr = {};
+    socklen_t addr_len = 0;
+#if CS_IPV4_ENABLED
+    struct sockaddr_in *addr4 = (struct sockaddr_in *)&to_addr;
+    addr4->sin_family = AF_INET;
+    addr4->sin_port = htons(port);
+    inet_aton("127.0.0.1", &addr4->sin_addr);
+    addr_len = sizeof(struct sockaddr_in);
 #else
-    struct sockaddr_in to_addr;
-    memset(&to_addr, 0, sizeof(to_addr));
-    to_addr.sin_family = AF_INET;
-    to_addr.sin_port = htons(port);
-    inet_aton("127.0.0.1", &to_addr.sin_addr);
+    struct sockaddr_in6 *addr6 = (struct sockaddr_in6 *)&to_addr;
+    addr6->sin6_family = AF_INET6;
+    addr6->sin6_port = htons(port);
+    inet6_aton("::1", &addr6->sin6_addr);
+    addr_len = sizeof(struct sockaddr_in6);
 #endif
 
-    int ret = sendto(send_fd, data, data_len, 0,
-                     (struct sockaddr *)&to_addr, sizeof(to_addr));
+    ret = sendto(send_fd, data, data_len, 0, (struct sockaddr *)&to_addr, addr_len);
 
     if (ret < 0) {
         return -1;

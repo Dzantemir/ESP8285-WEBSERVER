@@ -1,5 +1,5 @@
-#ifndef _DISKIO_SD_SPI_H_
-#define _DISKIO_SD_SPI_H_
+#ifndef DISKIO_SD_SPI_H_
+#define DISKIO_SD_SPI_H_
 
 #include "ff.h"
 #include "diskio.h"
@@ -10,15 +10,15 @@
 extern "C" {
 #endif
 
-#define SD_PWD_MAX_LEN 16   // SD спецификация: максимум 16 байт
+#define SD_PWD_MAX_LEN 16   /* SD спецификация: максимум 16 байт */
 
 /**
  * @brief Конфигурация SD SPI диска
  */
 typedef struct {
-    gpio_num_t cs_io_num;        /**< CS pin (GPIO5 по умолчанию) */
-    const char *password;        /**< Пароль для разблокировки SD карты (NULL = не пытаться) */
-    uint8_t pwd_len;             /**< Длина пароля (0 = пароль не задан) */
+    gpio_num_t cs_io_num;   /**< CS pin (GPIO5 по умолчанию) */
+    const char *password;   /**< Пароль для разблокировки (NULL = не пытаться) */
+    uint8_t pwd_len;        /**< Длина пароля (0 = пароль не задан) */
 } sd_spi_config_t;
 
 /* ─────────────────────────────────────────────────────────────────
@@ -26,35 +26,31 @@ typedef struct {
  *
  * Жизненный цикл:  bus_init → ... → bus_deinit
  * bus_init создаёт мьютекс и инициализирует HSPI.
- * Вызывается ДО запуска рабочих задач — без гонок, без candidate-mutex.
- * bus_deinit деинициализирует HSPI и удаляет мьютекс (потокобезопасна).
+ * Вызывается ДО запуска рабочих задач — без гонок.
+ * bus_deinit деинициализирует HSPI и удаляет мьютекс.
  * ───────────────────────────────────────────────────────────────── */
 
 /**
  * @brief Инициализация SPI шины
  *
- * Создаёт мьютекс и инициализирует HSPI периферию.
- * Идемпотентна: повторный вызов возвращает ESP_OK.
+ * Создаёт мьютекс и инициализирует HSPI.
+ * Идемпотентна: повторный вызов (s_spi_mutex != NULL) возвращает ESP_OK.
  *
- * КОНТРАКТ: вызывается ДО запуска рабочих задач (из app_main
- * или однопоточного стартапа). Нет конкуренции — нет гонки —
- * мьютекс создаётся просто, без candidate/SuspendAll/танцев.
+ * КОНТРАКТ: вызывается ДО запуска рабочих задач (app_main / однопоточный
+ * стартап). Параллельные вызовы не защищены.
  *
- * @return ESP_OK — шина инициализирована
- *         ESP_ERR_NO_MEM — не хватило памяти на мьютекс
+ * @return ESP_OK
+ *         ESP_ERR_NO_MEM
+ *         иные ошибки spi_init()
  */
 esp_err_t sd_spi_bus_init(void);
 
 /**
  * @brief Деинициализация SPI шины
  *
- * Деинициализирует HSPI периферию и удаляет мьютекс.
  * Вызывать ПОСЛЕ sd_spi_diskio_unregister() для всех дисков.
  *
- * Берёт мьютекс (ожидая завершения текущих операций),
- * затем деинициализирует SPI и удаляет мьютекс удерживая его.
- *
- * @return ESP_OK — шина деинициализирована
+ * @return ESP_OK
  *         ESP_ERR_INVALID_STATE — шина не была инициализирована
  *         ESP_ERR_TIMEOUT — мьютекс занят
  */
@@ -65,65 +61,40 @@ esp_err_t sd_spi_bus_deinit(void);
  *
  * Жизненный цикл:  diskio_register → ... → diskio_unregister
  * Требует предварительно инициализированной шины (bus_init).
+ * Поддерживается только pdrv == 0.
  * ───────────────────────────────────────────────────────────────── */
 
 /**
- * @brief Регистрация диска в FatFs
- *
- * Настраивает CS GPIO и регистрирует diskio-коллбэки в FatFs.
- * Требует предварительно инициализированной шины (sd_spi_bus_init).
- *
- * @param pdrv Номер физического диска (обычно 0)
- * @param config Настройки: CS пин + пароль для разблокировки
- * @return ESP_OK при успехе
- *         ESP_ERR_INVALID_STATE — шина не инициализирована
- *         ESP_ERR_INVALID_ARG — неверные аргументы
+ * @brief Регистрация диска в FatFs (только pdrv == 0)
  */
 esp_err_t sd_spi_diskio_register(BYTE pdrv, const sd_spi_config_t *config);
 
 /**
  * @brief Снятие регистрации диска из FatFs
- *
- * Откатывает всё, что сделал sd_spi_diskio_register():
- * ff_diskio_unregister → CS GPIO в INPUT → сброс состояния драйвера.
- * НЕ затрагивает SPI шину и мьютекс — для этого вызовите sd_spi_bus_deinit().
- *
- * @param pdrv Номер физического диска (обычно 0)
  */
 void sd_spi_diskio_unregister(BYTE pdrv);
 
 /* ─────────────────────────────────────────────────────────────────
  * Уровень 2: VFS (удобные обёртки)
- *
- * Комбинируют все уровни в один вызов.
  * ───────────────────────────────────────────────────────────────── */
 
 /**
- * @brief Монтирование VFS FatFs с использованием SD SPI
+ * @brief Монтирование VFS FatFs с SD SPI
  *
- * Выполняет: bus_init → diskio_register → VFS register → f_mount.
+ * Порядок: bus_init → diskio_register → disk_initialize →
+ *          [unlock при STA_PROTECT] → VFS register → f_mount.
  *
- * f_mount() внутри вызывает disk_initialize() (через find_volume()),
- * которая проверяет блокировку карты через CMD13 и устанавливает STA_PROTECT.
- * Если карта заблокирована — f_mount возвращает FR_WRITE_PROTECTED.
- * При наличии пароля в config — автоматически разблокирует и повторяет f_mount.
- *
- * @param base_path Путь монтирования (например, "/sdcard")
- * @param pdrv Номер физического диска (обычно 0)
- * @param config Настройки пинов + пароль для разблокировки
- * @param max_files Максимальное количество одновременно открытых файлов
- * @return esp_err_t ESP_OK при успехе
+ * Пароль из config используется ДО f_mount (FatFs R0.13c не возвращает
+ * FR_WRITE_PROTECTED из f_mount из‑за STA_PROTECT).
  */
-esp_err_t esp_vfs_fat_sd_spi_mount(const char* base_path, BYTE pdrv,
-                                    const sd_spi_config_t *config, size_t max_files);
+esp_err_t esp_vfs_fat_sd_spi_mount(const char *base_path, BYTE pdrv,
+                                   const sd_spi_config_t *config,
+                                   size_t max_files);
 
 /**
  * @brief Размонтирование VFS FatFs
  *
- * Выполняет: f_unmount → VFS unregister → diskio_unregister → bus_deinit.
- *
- * @param base_path Путь монтирования
- * @param pdrv Номер физического диска
+ * f_unmount → VFS unregister → diskio_unregister → bus_deinit.
  */
 esp_err_t esp_vfs_fat_sd_spi_unmount(const char *base_path, BYTE pdrv);
 
@@ -133,39 +104,27 @@ esp_err_t esp_vfs_fat_sd_spi_unmount(const char *base_path, BYTE pdrv);
  * Все функции потокобезопасны — берут мьютекс SPI шины.
  * ───────────────────────────────────────────────────────────────── */
 
-/**
- * @brief Проверить заблокирована ли карта паролем
- * @return true если карта заблокирована
- */
+/** @brief true если карта заблокирована; false при ошибке/таймауте/не init */
 bool sd_spi_is_locked(BYTE pdrv);
 
-/**
- * @brief Разблокировать карту
- */
 esp_err_t sd_spi_unlock(BYTE pdrv, const uint8_t *password, uint8_t pwd_len);
 
-/**
- * @brief Заблокировать карту (пароль должен быть предварительно установлен через sd_spi_set_password)
- */
+/** @brief Заблокировать (пароль уже должен быть установлен на карте) */
 esp_err_t sd_spi_lock(BYTE pdrv, const uint8_t *password, uint8_t pwd_len);
 
 /**
  * @brief Установить или сменить пароль
- * @param old_pwd Текущий пароль (NULL и old_len=0 если пароля ещё нет)
- * @param new_pwd Новый пароль
+ * @param old_pwd NULL и old_len=0 если пароля ещё нет; иначе оба валидны
  */
 esp_err_t sd_spi_set_password(BYTE pdrv,
-                               const uint8_t *old_pwd, uint8_t old_len,
-                               const uint8_t *new_pwd, uint8_t new_len);
+                              const uint8_t *old_pwd, uint8_t old_len,
+                              const uint8_t *new_pwd, uint8_t new_len);
 
-/**
- * @brief Удалить пароль с карты (карта должна быть разблокирована)
- */
 esp_err_t sd_spi_clear_password(BYTE pdrv, const uint8_t *password, uint8_t pwd_len);
 
 /**
- * @brief Принудительное стирание заблокированной карты. ВСЕ ДАННЫЕ БУДУТ УНИЧТОЖЕНЫ.
- *        Использовать только при утере пароля.
+ * @brief Принудительное стирание. ВСЕ ДАННЫЕ УНИЧТОЖАЮТСЯ.
+ *        Только при утере пароля.
  */
 esp_err_t sd_spi_force_erase(BYTE pdrv);
 
@@ -173,4 +132,4 @@ esp_err_t sd_spi_force_erase(BYTE pdrv);
 }
 #endif
 
-#endif // _DISKIO_SD_SPI_H_
+#endif /* DISKIO_SD_SPI_H_ */
