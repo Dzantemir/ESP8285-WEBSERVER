@@ -1987,4 +1987,32 @@ ip4_addr_t dhcps_dns_getserver(void)
     return dns;
 }
 
-#endif // ESP_DHCPS
+#else /* !ESP_DHCPS */
+
+/*
+ * Stubs used when CONFIG_LWIP_DHCPS is disabled.
+ *
+ * The SDK's tcpip_adapter component calls these three functions
+ * unconditionally from tcpip_adapter_start()/tcpip_adapter_stop()
+ * (tcpip_adapter_lwip.c), so they must exist at link time even though the
+ * DHCP server itself is compiled out. They are only ever reached when the
+ * softAP interface is brought up; the streamer application runs in
+ * STA mode, so these stubs are never invoked in practice.
+ */
+void dhcps_start(struct netif *netif, ip4_addr_t ip)
+{
+    (void)netif;
+    (void)ip;
+}
+
+void dhcps_stop(struct netif *netif)
+{
+    (void)netif;
+}
+
+void dhcps_set_new_lease_cb(dhcps_cb_t cb)
+{
+    (void)cb;
+}
+
+#endif /* ESP_DHCPS */

@@ -123,9 +123,12 @@ if(CONFIG_LWIP_USE_ESP_GETADDRINFO)
     list(APPEND srcs "apps/netdb/esp_netdb.c")
 endif()
 
-if(CONFIG_LWIP_DHCPS OR NOT DEFINED CONFIG_LWIP_ENABLE)
-    list(APPEND srcs "apps/dhcpserver/dhcpserver.c")
-endif()
+# dhcpserver.c must ALWAYS be compiled: the SDK's tcpip_adapter component
+# references dhcps_start()/dhcps_stop()/dhcps_set_new_lease_cb()
+# unconditionally (tcpip_adapter_lwip.c:354/357/401), so the symbols have to
+# exist at link time even when CONFIG_LWIP_DHCPS is disabled. In that case the
+# file compiles to empty stubs — see the #else branch at the end of dhcpserver.c.
+list(APPEND srcs "apps/dhcpserver/dhcpserver.c")
 
 if(CONFIG_ETH_ENABLED)
     list(APPEND srcs "port/${target}/netif/ethernetif.c")
